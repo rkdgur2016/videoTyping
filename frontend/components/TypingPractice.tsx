@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import {
   RotateCcw,
   Volume1,
@@ -61,6 +61,7 @@ export function TypingPractice({
 
   const firstInputRef = useRef<HTMLInputElement>(null);
   const fullInputRef = useRef<HTMLInputElement>(null);
+  const inputRefs = useRef<Record<number, HTMLInputElement | null>>({});
 
   // Parse sentence into tokens for Easy mode (~40% blank words)
   const tokens: BlankToken[] = useMemo(() => {
@@ -89,6 +90,61 @@ export function TypingPractice({
     return tokens.find((t) => t.isBlank)?.index ?? -1;
   }, [tokens]);
 
+  // Words that user hasn't correctly completed yet (for selective hint)
+  const unwrittenWords = useMemo(() => {
+    if (difficulty === "easy") {
+      return tokens
+        .filter(
+          (t) =>
+            t.isBlank &&
+            normalizeText(blankInputs[t.index] || "") !== normalizeText(t.cleanWord)
+        )
+        .map((t) => t.cleanWord);
+    } else {
+      const targetWords = tokens.map((t) => t.cleanWord);
+      const userWords = normalizeText(fullInput).split(/\s+/).filter(Boolean);
+      const unwritten: string[] = [];
+      let uIdx = 0;
+      for (let i = 0; i < targetWords.length; i++) {
+        const targetNorm = normalizeText(targetWords[i]);
+        const userNorm = userWords[uIdx] ? normalizeText(userWords[uIdx]) : null;
+        if (userNorm && userNorm === targetNorm) {
+          uIdx++;
+        } else {
+          unwritten.push(targetWords[i]);
+        }
+      }
+      return unwritten;
+    }
+  }, [difficulty, tokens, blankInputs, fullInput]);
+
+  // Focus navigation helpers for Easy mode
+  const focusNextBlank = useCallback((currentIndex: number) => {
+    const blankTokens = tokens.filter((t) => t.isBlank);
+    const currentPos = blankTokens.findIndex((t) => t.index === currentIndex);
+    if (currentPos !== -1 && currentPos < blankTokens.length - 1) {
+      const nextToken = blankTokens[currentPos + 1];
+      const nextEl = inputRefs.current[nextToken.index];
+      if (nextEl) {
+        nextEl.focus();
+        nextEl.select();
+      }
+    }
+  }, [tokens]);
+
+  const focusPrevBlank = useCallback((currentIndex: number) => {
+    const blankTokens = tokens.filter((t) => t.isBlank);
+    const currentPos = blankTokens.findIndex((t) => t.index === currentIndex);
+    if (currentPos > 0) {
+      const prevToken = blankTokens[currentPos - 1];
+      const prevEl = inputRefs.current[prevToken.index];
+      if (prevEl) {
+        prevEl.focus();
+        prevEl.select();
+      }
+    }
+  }, [tokens]);
+
   // Reset inputs when segment changes
   useEffect(() => {
     setBlankInputs({});
@@ -99,17 +155,21 @@ export function TypingPractice({
 
     const timer = setTimeout(() => {
       if (difficulty === "easy") {
-        firstInputRef.current?.focus();
+        if (firstBlankIndex !== -1 && inputRefs.current[firstBlankIndex]) {
+          inputRefs.current[firstBlankIndex]?.focus();
+        } else {
+          firstInputRef.current?.focus();
+        }
       } else {
         fullInputRef.current?.focus();
       }
     }, 150);
 
     return () => clearTimeout(timer);
-  }, [segment.id, difficulty]);
+  }, [segment.id, difficulty, firstBlankIndex]);
 
   // Evaluation
-  const handleCheck = () => {
+  const handleCheck = useCallback(() => {
     let isAllCorrect = false;
 
     if (difficulty === "easy") {
@@ -135,16 +195,140 @@ export function TypingPractice({
       setStatus("incorrect");
       setShake(true);
       setTimeout(() => setShake(false), 400);
+
+      // Focus first incorrect blank for quick correction
+      if (difficulty === "easy") {
+        const blanks = tokens.filter((t) => t.isBlank);
+        const firstWrong = blanks.find((b) => {
+          const userVal = blankInputs[b.index] || "";
+          return normalizeText(userVal) !== normalizeText(b.cleanWord);
+        });
+        if (firstWrong && inputRefs.current[firstWrong.index]) {
+          inputRefs.current[firstWrong.index]?.focus();
+          inputRefs.current[firstWrong.index]?.select();
+        }
+      } else {
+        fullInputRef.current?.focus();
+      }
+    }
+  }, [difficulty, tokens, blankInputs, fullInput, segment.original_text, onNext]);
+
+  // Keep fresh references for global keyboard shortcuts
+  const statusRef = useRef(status);
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  const onNextRef = useRef(onNext);
+  useEffect(() => {
+    onNextRef.current = onNext;
+  }, [onNext]);
+
+  const onReplayRef = useRef(onReplay);
+  useEffect(() => {
+    onReplayRef.current = onReplay;
+  }, [onReplay]);
+
+  const handleCheckRef = useRef(handleCheck);
+  useEffect(() => {
+    handleCheckRef.current = handleCheck;
+  }, [handleCheck]);
+
+  // Global Keyboard Shortcuts: Ctrl (다시 듣기), Enter (정답 확인/다음 이동)
+  useEffect(() => {
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      // Ignore IME composition events (Korean character input)
+      if (e.isComposing || (e as unknown as { keyCode: number }).keyCode === 229) {
+        return;
+      }
+
+      // 1. Ctrl key -> 다시 듣기 (Replay current segment)
+      if (e.key === "Control" && !e.repeat) {
+        onReplayRef.current(1.0);
+        return;
+      }
+
+      // 2. Enter key -> 정답 확인 또는 다음 문장 이동
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (statusRef.current === "correct") {
+          onNextRef.current();
+        } else {
+          handleCheckRef.current();
+        }
+        return;
+      }
+    };
+
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleGlobalKeyDown);
+    };
+  }, []);
+
+  // Word-level Input handler for Easy mode (Auto advance on match or Space)
+  const handleBlankChange = (
+    tokenIndex: number,
+    rawVal: string,
+    cleanWord: string
+  ) => {
+    // If user typed space at the end, jump to next blank
+    if (rawVal.endsWith(" ")) {
+      const trimmed = rawVal.trim();
+      setBlankInputs((prev) => ({
+        ...prev,
+        [tokenIndex]: trimmed,
+      }));
+      if (status !== "idle") setStatus("idle");
+      focusNextBlank(tokenIndex);
+      return;
+    }
+
+    setBlankInputs((prev) => ({
+      ...prev,
+      [tokenIndex]: rawVal,
+    }));
+    if (status !== "idle") setStatus("idle");
+
+    // Automatically advance to the next blank input if the word matches!
+    if (rawVal.length > 0 && normalizeText(rawVal) === normalizeText(cleanWord)) {
+      setTimeout(() => {
+        focusNextBlank(tokenIndex);
+      }, 40);
     }
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter") {
+  const handleBlankKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    tokenIndex: number
+  ) => {
+    // Space: move to next blank immediately
+    if (e.key === " " || e.key === "Spacebar") {
       e.preventDefault();
-      if (status === "correct") {
-        onNext();
-      } else {
-        handleCheck();
+      focusNextBlank(tokenIndex);
+      return;
+    }
+
+    // Backspace on empty blank: move back to previous blank
+    if (e.key === "Backspace") {
+      const currentVal = blankInputs[tokenIndex] || "";
+      if (!currentVal) {
+        e.preventDefault();
+        focusPrevBlank(tokenIndex);
+        return;
+      }
+    }
+
+    // Arrow navigation
+    if (e.key === "ArrowRight") {
+      const el = e.currentTarget;
+      if (el.selectionStart === el.value.length) {
+        focusNextBlank(tokenIndex);
+      }
+    } else if (e.key === "ArrowLeft") {
+      const el = e.currentTarget;
+      if (el.selectionStart === 0) {
+        focusPrevBlank(tokenIndex);
       }
     }
   };
@@ -215,17 +399,15 @@ export function TypingPractice({
               return (
                 <span key={idx} className="inline-flex items-baseline">
                   <input
-                    ref={token.index === firstBlankIndex ? firstInputRef : null}
+                    ref={(el) => {
+                      inputRefs.current[token.index] = el;
+                    }}
                     type="text"
                     value={value}
-                    onChange={(e) => {
-                      setBlankInputs((prev) => ({
-                        ...prev,
-                        [token.index]: e.target.value,
-                      }));
-                      if (status !== "idle") setStatus("idle");
-                    }}
-                    onKeyDown={handleKeyDown}
+                    onChange={(e) =>
+                      handleBlankChange(token.index, e.target.value, token.cleanWord)
+                    }
+                    onKeyDown={(e) => handleBlankKeyDown(e, token.index)}
                     style={{
                       width: `${Math.max(token.cleanWord.length * 15 + 10, 54)}px`,
                     }}
@@ -255,7 +437,6 @@ export function TypingPractice({
                 setFullInput(e.target.value);
                 if (status !== "idle") setStatus("idle");
               }}
-              onKeyDown={handleKeyDown}
               placeholder="들리는 문장 전체를 입력하세요..."
               className={`w-full bg-transparent border-b-2 text-xl sm:text-2xl py-2 outline-none transition-colors ${
                 status === "correct"
@@ -283,8 +464,24 @@ export function TypingPractice({
         )}
 
         {showHint && (
-          <div className="mt-2 text-xs font-mono text-amber-900">
-            정답: {segment.original_text}
+          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-amber-900 bg-amber-50/80 border border-amber-200/80 px-3 py-2 rounded-lg">
+            <span className="font-semibold text-amber-950">미작성 단어 힌트:</span>
+            {unwrittenWords.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                {unwrittenWords.map((word, i) => (
+                  <span
+                    key={i}
+                    className="bg-white px-2 py-0.5 rounded border border-amber-200 text-amber-900 font-semibold shadow-xs"
+                  >
+                    {word}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="text-stone-600">
+                모든 단어가 올바르게 입력되었습니다. Enter 키를 눌러 정답을 확인하세요!
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -297,10 +494,13 @@ export function TypingPractice({
             type="button"
             onClick={() => onReplay(1.0)}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-stone-700 hover:text-stone-950 hover:bg-stone-100 transition-colors"
-            title="현재 문장 다시 듣기"
+            title="현재 문장 다시 듣기 (단축키: Ctrl)"
           >
             <RotateCcw className="w-3.5 h-3.5 text-amber-900" />
             <span>다시 듣기</span>
+            <kbd className="hidden sm:inline-block px-1 py-0.5 text-[10px] font-mono font-normal text-stone-500 bg-stone-100 border border-stone-200 rounded">
+              Ctrl
+            </kbd>
           </button>
 
           <button
@@ -328,9 +528,13 @@ export function TypingPractice({
             type="button"
             onClick={handleCheck}
             className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-900 hover:bg-amber-950 text-white font-medium text-xs sm:text-sm transition-colors shadow-sm"
+            title="정답 확인 (단축키: Enter)"
           >
             <Check className="w-4 h-4" />
             <span>정답 확인</span>
+            <kbd className="hidden sm:inline-block px-1.5 py-0.5 text-[10px] font-mono font-normal text-amber-100 bg-amber-950/60 border border-amber-800/60 rounded">
+              Enter
+            </kbd>
           </button>
 
           <button

@@ -1,0 +1,14 @@
+{
+  "name": "videotyping",
+  "version": "1.0.0",
+  "description": "YouTube 동영상의 자막을 추출하여 영상 재생과 함께 실시간으로 타이핑 및 섀도잉(Shadowing) 연습을 할 수 있는 풀스택 웹 애플리케이션",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently -n \"backend,frontend\" -c \"cyan,magenta\" \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "dev:backend": "cd backend && .venv\\Scripts\\python -m uvicorn app.main:app --reload --port 8000",
+    "dev:frontend": "npm --prefix frontend run dev"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
