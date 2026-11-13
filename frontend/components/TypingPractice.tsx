@@ -17,6 +17,7 @@ interface TypingPracticeProps {
   onReplay: (speed?: number) => void;
   onNext: () => void;
   onSkip: () => void;
+  onJumpTo?: (index: number) => void;
   isPaused: boolean;
 }
 
@@ -38,6 +39,7 @@ function normalizeText(str: string): string {
 interface BlankToken {
   index: number;
   word: string;
+  prefix: string;
   cleanWord: string;
   punctuation: string;
   isBlank: boolean;
@@ -50,39 +52,90 @@ export function TypingPractice({
   onReplay,
   onNext,
   onSkip,
+  onJumpTo,
   isPaused,
 }: TypingPracticeProps) {
   const [difficulty, setDifficulty] = useState<DifficultyMode>("easy");
   const [blankInputs, setBlankInputs] = useState<Record<number, string>>({});
   const [fullInput, setFullInput] = useState("");
+  const [jumpInput, setJumpInput] = useState(String(segmentIndex + 1));
   const [status, setStatus] = useState<"idle" | "correct" | "incorrect">("idle");
-  const [showHint, setShowHint] = useState(false);
   const [shake, setShake] = useState(false);
 
   const firstInputRef = useRef<HTMLInputElement>(null);
   const fullInputRef = useRef<HTMLInputElement>(null);
+  const jumpInputRef = useRef<HTMLInputElement>(null);
   const inputRefs = useRef<Record<number, HTMLInputElement | null>>({});
 
-  // Parse sentence into tokens for Easy mode (~40% blank words)
+  useEffect(() => {
+    setJumpInput(String(segmentIndex + 1));
+  }, [segmentIndex]);
+
+  const handleJumpSubmit = useCallback(() => {
+    if (!onJumpTo) return;
+    const parsed = parseInt(jumpInput.trim(), 10);
+    if (isNaN(parsed)) {
+      setJumpInput(String(segmentIndex + 1));
+      return;
+    }
+    const clamped = Math.max(1, Math.min(totalSegments, parsed));
+    setJumpInput(String(clamped));
+    if (clamped - 1 !== segmentIndex) {
+      onJumpTo(clamped - 1);
+    }
+  }, [jumpInput, onJumpTo, segmentIndex, totalSegments]);
+
+  // Parse sentence into tokens for Easy mode (~40% blank words, strictly real words only)
   const tokens: BlankToken[] = useMemo(() => {
     const rawTokens = segment.original_text.split(/\s+/).filter(Boolean);
-    
-    return rawTokens.map((raw, idx) => {
-      const match = raw.match(/^([a-zA-Z0-9\uAC00-\uD7A3'’]+)([^a-zA-Z0-9\uAC00-\uD7A3'’]*)$/);
-      const clean = match ? match[1] : raw;
-      const punct = match ? match[2] : "";
+    let eligibleCount = 0;
+    let inBracket = false;
 
-      const isEligible = clean.length >= 2;
-      const isBlank = isEligible && (idx % 2 === 1 || (idx % 3 === 0 && clean.length > 3));
+    const parsed = rawTokens.map((raw, idx) => {
+      if (/[\[\(<]/.test(raw)) inBracket = true;
+      const hasBrackets = inBracket || /[\[\]()<>]/.test(raw);
+      if (/[\]\)>]/.test(raw)) inBracket = false;
+
+      const match = hasBrackets
+        ? null
+        : raw.match(
+            /^([^a-zA-Z0-9\uAC00-\uD7A3]*)([a-zA-Z\uAC00-\uD7A3]+(?:['’][a-zA-Z\uAC00-\uD7A3]+)*)([^a-zA-Z0-9\uAC00-\uD7A3]*)$/
+          );
+
+      const prefix = match ? match[1] : "";
+      const clean = match ? match[2] : "";
+      const punct = match ? match[3] : "";
+
+      const normClean = normalizeText(clean);
+      const isEligible = normClean.length >= 2;
+
+      let isBlank = false;
+      if (isEligible) {
+        isBlank =
+          eligibleCount % 2 === 1 ||
+          (eligibleCount % 3 === 0 && normClean.length > 3);
+        eligibleCount++;
+      }
 
       return {
         index: idx,
         word: raw,
+        prefix,
         cleanWord: clean,
         punctuation: punct,
         isBlank,
       };
     });
+
+    // Ensure at least one blank if there is an eligible word but none was picked
+    if (eligibleCount > 0 && !parsed.some((t) => t.isBlank)) {
+      const firstEligible = parsed.find((t) => normalizeText(t.cleanWord).length >= 2);
+      if (firstEligible) {
+        firstEligible.isBlank = true;
+      }
+    }
+
+    return parsed;
   }, [segment.original_text]);
 
   // Find the index of the very first blank token
@@ -90,33 +143,21 @@ export function TypingPractice({
     return tokens.find((t) => t.isBlank)?.index ?? -1;
   }, [tokens]);
 
-  // Words that user hasn't correctly completed yet (for selective hint)
-  const unwrittenWords = useMemo(() => {
+  // Fill answers directly into the inputs when user clicks "정답 보기"
+  const handleShowAnswer = useCallback(() => {
     if (difficulty === "easy") {
-      return tokens
-        .filter(
-          (t) =>
-            t.isBlank &&
-            normalizeText(blankInputs[t.index] || "") !== normalizeText(t.cleanWord)
-        )
-        .map((t) => t.cleanWord);
-    } else {
-      const targetWords = tokens.map((t) => t.cleanWord);
-      const userWords = normalizeText(fullInput).split(/\s+/).filter(Boolean);
-      const unwritten: string[] = [];
-      let uIdx = 0;
-      for (let i = 0; i < targetWords.length; i++) {
-        const targetNorm = normalizeText(targetWords[i]);
-        const userNorm = userWords[uIdx] ? normalizeText(userWords[uIdx]) : null;
-        if (userNorm && userNorm === targetNorm) {
-          uIdx++;
-        } else {
-          unwritten.push(targetWords[i]);
+      const filled: Record<number, string> = {};
+      tokens.forEach((t) => {
+        if (t.isBlank) {
+          filled[t.index] = t.cleanWord;
         }
-      }
-      return unwritten;
+      });
+      setBlankInputs(filled);
+    } else {
+      setFullInput(segment.original_text);
     }
-  }, [difficulty, tokens, blankInputs, fullInput]);
+    setStatus("idle");
+  }, [difficulty, tokens, segment.original_text]);
 
   // Focus navigation helpers for Easy mode
   const focusNextBlank = useCallback((currentIndex: number) => {
@@ -150,7 +191,6 @@ export function TypingPractice({
     setBlankInputs({});
     setFullInput("");
     setStatus("idle");
-    setShowHint(false);
     setShake(false);
 
     const timer = setTimeout(() => {
@@ -248,8 +288,11 @@ export function TypingPractice({
         return;
       }
 
-      // 2. Enter key -> 정답 확인 또는 다음 문장 이동
+      // 2. Enter key -> 정답 확인 또는 다음 문장 이동 (단, 문장 번호 이동 입력창 포커스 시 제외)
       if (e.key === "Enter") {
+        if (jumpInputRef.current && document.activeElement === jumpInputRef.current) {
+          return;
+        }
         e.preventDefault();
         if (statusRef.current === "correct") {
           onNextRef.current();
@@ -338,9 +381,38 @@ export function TypingPractice({
       {/* Top Meta & Difficulty bar (No heavy boxes) */}
       <div className="flex items-center justify-between text-xs text-stone-500 pb-2 border-b border-stone-200">
         <div className="flex items-center gap-3">
-          <span className="font-semibold text-stone-900 text-sm">
-            문장 {segmentIndex + 1} <span className="text-stone-400 font-normal">/ {totalSegments}</span>
-          </span>
+          <div className="flex items-center gap-1.5 text-sm">
+            <span className="font-semibold text-stone-900">문장</span>
+            <input
+              ref={jumpInputRef}
+              type="text"
+              inputMode="numeric"
+              value={jumpInput}
+              onChange={(e) => setJumpInput(e.target.value.replace(/[^0-9]/g, ""))}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleJumpSubmit();
+                  jumpInputRef.current?.blur();
+                }
+              }}
+              onBlur={() => setJumpInput(String(segmentIndex + 1))}
+              aria-label="이동할 문장 번호"
+              className="w-12 px-1.5 py-0.5 text-center font-semibold text-stone-900 bg-white border border-stone-300 rounded focus:outline-none focus:border-stone-900 transition-colors"
+            />
+            <span className="text-stone-400 font-normal">/ {totalSegments}</span>
+            <button
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                handleJumpSubmit();
+              }}
+              className="ml-0.5 px-2 py-0.5 text-xs font-medium text-stone-700 bg-stone-100 hover:bg-stone-200 hover:text-stone-900 rounded transition-colors"
+            >
+              이동
+            </button>
+          </div>
           {isPaused && (
             <span className="text-amber-800 font-medium flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-amber-700 animate-pulse" />
@@ -398,6 +470,9 @@ export function TypingPractice({
 
               return (
                 <span key={idx} className="inline-flex items-baseline">
+                  {token.prefix && (
+                    <span className="text-stone-700">{token.prefix}</span>
+                  )}
                   <input
                     ref={(el) => {
                       inputRefs.current[token.index] = el;
@@ -462,28 +537,6 @@ export function TypingPractice({
             틀린 단어가 있습니다. 빨간색 단어를 다시 듣고 고쳐보세요.
           </div>
         )}
-
-        {showHint && (
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-amber-900 bg-amber-50/80 border border-amber-200/80 px-3 py-2 rounded-lg">
-            <span className="font-semibold text-amber-950">미작성 단어 힌트:</span>
-            {unwrittenWords.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-1.5 font-mono">
-                {unwrittenWords.map((word, i) => (
-                  <span
-                    key={i}
-                    className="bg-white px-2 py-0.5 rounded border border-amber-200 text-amber-900 font-semibold shadow-xs"
-                  >
-                    {word}
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <span className="text-stone-600">
-                모든 단어가 올바르게 입력되었습니다. Enter 키를 눌러 정답을 확인하세요!
-              </span>
-            )}
-          </div>
-        )}
       </div>
 
       {/* Control Buttons (Warm brown, clean black, airy alignment) */}
@@ -514,14 +567,14 @@ export function TypingPractice({
           </button>
         </div>
 
-        {/* Check & Hint Actions */}
+        {/* Check & Answer Actions */}
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setShowHint(!showHint)}
-            className="text-xs text-stone-500 hover:text-stone-800 px-2.5 py-1.5 transition-colors"
+            onClick={handleShowAnswer}
+            className="text-xs px-3 py-1.5 rounded-lg border bg-white border-stone-200 text-stone-700 hover:bg-stone-50 hover:text-stone-900 transition-colors font-medium"
           >
-            {showHint ? "힌트 닫기" : "정답 힌트"}
+            정답 보기
           </button>
 
           <button

@@ -7,16 +7,10 @@ import {
   ArrowLeft,
   Loader2,
   AlertCircle,
-  RefreshCw,
-  List,
-  PanelRightClose,
-  PanelRightOpen,
-  Award,
 } from "lucide-react";
 import { Navbar } from "@/components/Navbar";
 import { YouTubeSyncPlayer } from "@/components/YouTubeSyncPlayer";
 import { TypingPractice } from "@/components/TypingPractice";
-import { TranscriptSidebar } from "@/components/TranscriptSidebar";
 import { fetchTranscript } from "@/lib/api";
 import { TranscriptResponse, UnifiedSegment } from "@/types/transcript";
 
@@ -28,18 +22,18 @@ function WatchPlayerContent() {
   const [data, setData] = useState<TranscriptResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [currentTime, setCurrentTime] = useState(0);
 
   // Active segment index
   const [currentIndex, setCurrentIndex] = useState(0);
   const [completedIds, setCompletedIds] = useState<Set<number>>(new Set());
   const [isPausedForTyping, setIsPausedForTyping] = useState(false);
 
-  // Collapsible transcript list toggle
-  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const playerRef = useRef<any>(null);
+
+  const handlePlayerReady = useCallback((p: unknown) => {
+    playerRef.current = p;
+  }, []);
 
   const loadTranscript = async (url: string, targetLang: string) => {
     if (!url) {
@@ -147,14 +141,19 @@ function WatchPlayerContent() {
     }
   };
 
-  const handleSelectSegment = (index: number) => {
-    if (!data?.segments?.[index]) return;
-    setCurrentIndex(index);
-    const seg = data.segments[index];
-    if (playerRef.current) {
-      playerRef.current.seekTo(seg.start, true);
-      playerRef.current.playVideo();
-      setIsPausedForTyping(false);
+  const handleJumpToSegment = (targetIndex: number) => {
+    if (!data?.segments) return;
+    const clampedIndex = Math.max(0, Math.min(data.segments.length - 1, targetIndex));
+    setCurrentIndex(clampedIndex);
+    const targetSeg = data.segments[clampedIndex];
+    if (playerRef.current && targetSeg) {
+      try {
+        playerRef.current.seekTo(targetSeg.start, true);
+        playerRef.current.playVideo();
+        setIsPausedForTyping(false);
+      } catch {
+        // Ignore
+      }
     }
   };
 
@@ -184,33 +183,6 @@ function WatchPlayerContent() {
               </span>
             )}
           </div>
-
-          {/* Right Header: Sidebar toggle button */}
-          {data && (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                  isSidebarOpen
-                    ? "bg-stone-900 text-white border-stone-900"
-                    : "bg-white text-stone-700 border-stone-200 hover:bg-stone-50"
-                }`}
-              >
-                {isSidebarOpen ? (
-                  <>
-                    <PanelRightClose className="w-3.5 h-3.5" />
-                    <span>목록 닫기</span>
-                  </>
-                ) : (
-                  <>
-                    <List className="w-3.5 h-3.5 text-amber-800" />
-                    <span>전체 문장 목록 ({data.segments.length})</span>
-                  </>
-                )}
-              </button>
-            </div>
-          )}
         </div>
 
         {/* Loading State */}
@@ -253,56 +225,32 @@ function WatchPlayerContent() {
 
         {/* Workspace: Airy, box-free layout */}
         {!loading && !error && data && currentSegment && (
-          <div className="flex flex-col lg:flex-row gap-6 items-start">
-            {/* Main Center Area: Video + Typing Practice */}
-            <div
-              className={`w-full transition-all duration-300 ${
-                isSidebarOpen ? "lg:w-7/12" : "max-w-3xl mx-auto"
-              }`}
-            >
-              <YouTubeSyncPlayer
-                videoId={data.video_id}
-                currentTime={currentTime}
-                onTimeUpdate={setCurrentTime}
-                onPlayerReady={(p) => {
-                  playerRef.current = p;
-                }}
-                activeSegment={currentSegment}
-                onSegmentEnd={handleSegmentEnd}
-                autoPauseAtSegmentEnd={true}
-                onPrevSegment={handlePrevSegment}
-                onNextSegment={handleSkip}
-                hasPrevSegment={currentIndex > 0}
-                hasNextSegment={currentIndex < data.segments.length - 1}
+          <div className="w-full max-w-3xl mx-auto">
+            <YouTubeSyncPlayer
+              videoId={data.video_id}
+              onPlayerReady={handlePlayerReady}
+              activeSegment={currentSegment}
+              onSegmentEnd={handleSegmentEnd}
+              autoPauseAtSegmentEnd={true}
+              onPrevSegment={handlePrevSegment}
+              onNextSegment={handleSkip}
+              hasPrevSegment={currentIndex > 0}
+              hasNextSegment={currentIndex < data.segments.length - 1}
+            />
+
+            <div className="mt-4">
+              <TypingPractice
+                key={currentSegment.id}
+                segment={currentSegment}
+                segmentIndex={currentIndex}
+                totalSegments={data.segments.length}
+                onReplay={handleReplay}
+                onNext={handleNextSegment}
+                onSkip={handleSkip}
+                onJumpTo={handleJumpToSegment}
+                isPaused={isPausedForTyping}
               />
-
-              <div className="mt-4">
-                <TypingPractice
-                  key={currentSegment.id}
-                  segment={currentSegment}
-                  segmentIndex={currentIndex}
-                  totalSegments={data.segments.length}
-                  onReplay={handleReplay}
-                  onNext={handleNextSegment}
-                  onSkip={handleSkip}
-                  isPaused={isPausedForTyping}
-                />
-              </div>
             </div>
-
-            {/* Collapsible Transcript Sidebar */}
-            {isSidebarOpen && (
-              <div className="w-full lg:w-5/12 h-[600px] transition-all duration-300">
-                <TranscriptSidebar
-                  segments={data.segments}
-                  currentSegmentIndex={currentIndex}
-                  completedSegmentIds={completedIds}
-                  onSelectSegment={handleSelectSegment}
-                  targetLanguage={data.target_language}
-                  onClose={() => setIsSidebarOpen(false)}
-                />
-              </div>
-            )}
           </div>
         )}
       </main>

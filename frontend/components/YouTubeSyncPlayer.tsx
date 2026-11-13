@@ -8,8 +8,6 @@ import { formatTime } from "@/lib/utils";
 
 interface YouTubeSyncPlayerProps {
   videoId: string;
-  currentTime: number;
-  onTimeUpdate: (time: number) => void;
   onPlayerReady?: (player: YouTubePlayer) => void;
   activeSegment?: UnifiedSegment;
   onSegmentEnd?: () => void;
@@ -22,8 +20,6 @@ interface YouTubeSyncPlayerProps {
 
 export function YouTubeSyncPlayer({
   videoId,
-  currentTime,
-  onTimeUpdate,
   onPlayerReady,
   activeSegment,
   onSegmentEnd,
@@ -34,9 +30,27 @@ export function YouTubeSyncPlayer({
   hasNextSegment = false,
 }: YouTubeSyncPlayerProps) {
   const playerRef = useRef<YouTubePlayer | null>(null);
+  const currentTimeRef = useRef<number>(0);
+  const activeSegmentRef = useRef<UnifiedSegment | undefined>(activeSegment);
+  const onSegmentEndRef = useRef<(() => void) | undefined>(onSegmentEnd);
+  const [displayTime, setDisplayTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [duration, setDuration] = useState(0);
   const intervalRef = useRef<NodeJS.Timeout | null>(null);
+
+  useEffect(() => {
+    activeSegmentRef.current = activeSegment;
+  }, [activeSegment]);
+
+  useEffect(() => {
+    onSegmentEndRef.current = onSegmentEnd;
+  }, [onSegmentEnd]);
+
+  const updateCurrentTime = useCallback((time: number) => {
+    currentTimeRef.current = time;
+    const floored = Math.floor(time);
+    setDisplayTime((prev) => (prev === floored ? prev : floored));
+  }, []);
 
   // Poll current player time while playing & enforce strict sentence boundary
   const startTimer = useCallback((player: YouTubePlayer) => {
@@ -45,19 +59,20 @@ export function YouTubeSyncPlayer({
       try {
         if (player && typeof player.getCurrentTime === "function") {
           const time = await player.getCurrentTime();
-          onTimeUpdate(time);
+          updateCurrentTime(time);
 
+          const currentSeg = activeSegmentRef.current;
           // If auto-pause is enabled and the sentence ended, stop video and rewind to sentence start
-          if (autoPauseAtSegmentEnd && activeSegment) {
-            const segmentEnd = activeSegment.start + activeSegment.duration;
-            if (time >= segmentEnd - 0.12) {
+          if (autoPauseAtSegmentEnd && currentSeg) {
+            const segmentEnd = currentSeg.start + currentSeg.duration;
+            if (time >= segmentEnd - 0.05) {
               player.pauseVideo();
               setIsPlaying(false);
               // Reset playhead back to segment start so subsequent play stays strictly within this sentence
-              player.seekTo(activeSegment.start, true);
-              onTimeUpdate(activeSegment.start);
-              if (onSegmentEnd) {
-                onSegmentEnd();
+              player.seekTo(currentSeg.start, true);
+              updateCurrentTime(currentSeg.start);
+              if (onSegmentEndRef.current) {
+                onSegmentEndRef.current();
               }
             }
           }
@@ -66,7 +81,7 @@ export function YouTubeSyncPlayer({
         // Player might be unmounting
       }
     }, 100);
-  }, [activeSegment, autoPauseAtSegmentEnd, onSegmentEnd, onTimeUpdate]);
+  }, [autoPauseAtSegmentEnd, updateCurrentTime]);
 
   const stopTimer = () => {
     if (intervalRef.current) {
@@ -104,7 +119,9 @@ export function YouTubeSyncPlayer({
       setIsPlaying(false);
       stopTimer();
       if (typeof player.getCurrentTime === "function") {
-        onTimeUpdate(player.getCurrentTime());
+        Promise.resolve(player.getCurrentTime()).then((t) => {
+          if (typeof t === "number") updateCurrentTime(t);
+        });
       }
     }
   };
@@ -117,9 +134,10 @@ export function YouTubeSyncPlayer({
       // Ensure playing stays within the current sentence if already at or past the end
       if (activeSegment) {
         const segmentEnd = activeSegment.start + activeSegment.duration;
-        if (currentTime >= segmentEnd - 0.2 || currentTime < activeSegment.start) {
+        const now = currentTimeRef.current;
+        if (now >= segmentEnd - 0.2 || now < activeSegment.start) {
           playerRef.current.seekTo(activeSegment.start, true);
-          onTimeUpdate(activeSegment.start);
+          updateCurrentTime(activeSegment.start);
         }
       }
       playerRef.current.playVideo();
@@ -197,7 +215,7 @@ export function YouTubeSyncPlayer({
         {/* Current Time Progress */}
         <div className="flex items-center gap-1.5 font-mono text-stone-500">
           <Clock className="w-3 h-3 text-stone-400" />
-          <span className="font-semibold text-stone-900">{formatTime(currentTime)}</span>
+          <span className="font-semibold text-stone-900">{formatTime(displayTime)}</span>
           <span>/</span>
           <span>{formatTime(duration)}</span>
         </div>

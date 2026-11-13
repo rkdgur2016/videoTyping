@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect, useMemo } from "react";
+import { useState, useRef, useEffect, useMemo, memo } from "react";
 import {
   Search,
   Download,
@@ -21,7 +21,7 @@ interface TranscriptSidebarProps {
   onClose?: () => void;
 }
 
-export function TranscriptSidebar({
+export const TranscriptSidebar = memo(function TranscriptSidebar({
   segments,
   currentSegmentIndex,
   completedSegmentIds,
@@ -45,11 +45,18 @@ export function TranscriptSidebar({
     }
   }, [currentSegmentIndex]);
 
+  const indexedSegments = useMemo(
+    () => segments.map((seg, idx) => ({ seg, originalIndex: idx })),
+    [segments]
+  );
+
   const filteredSegments = useMemo(() => {
-    if (!searchQuery.trim()) return segments;
+    if (!searchQuery.trim()) return indexedSegments;
     const q = searchQuery.toLowerCase();
-    return segments.filter((s) => s.original_text.toLowerCase().includes(q));
-  }, [segments, searchQuery]);
+    return indexedSegments.filter(({ seg }) =>
+      seg.original_text.toLowerCase().includes(q)
+    );
+  }, [indexedSegments, searchQuery]);
 
   const handleCopyAll = async () => {
     const text = generateTxt(segments, "original");
@@ -176,8 +183,7 @@ export function TranscriptSidebar({
             검색 결과가 없습니다.
           </div>
         ) : (
-          filteredSegments.map((seg) => {
-            const originalIndex = segments.findIndex((s) => s.id === seg.id);
+          filteredSegments.map(({ seg, originalIndex }) => {
             const isActive = originalIndex === currentSegmentIndex;
             const isCompleted = completedSegmentIds.has(seg.id);
 
@@ -186,6 +192,10 @@ export function TranscriptSidebar({
                 key={seg.id}
                 ref={isActive ? activeItemRef : null}
                 onClick={() => onSelectSegment(originalIndex)}
+                style={{
+                  contentVisibility: "auto",
+                  containIntrinsicSize: "0 60px",
+                }}
                 className={`p-2.5 transition-colors cursor-pointer text-xs ${
                   isActive
                     ? "bg-amber-50/70 text-amber-950 font-medium"
@@ -221,4 +231,4 @@ export function TranscriptSidebar({
       </div>
     </div>
   );
-}
+});

@@ -1,12 +1,87 @@
 import html
+import json
+import logging
 import re
-from typing import List, Dict, Any
+import threading
+from pathlib import Path
+from typing import List, Dict, Any, Optional
 from urllib.parse import urlparse, parse_qs
 from youtube_transcript_api import (
     YouTubeTranscriptApi,
 )
 
+logger = logging.getLogger("video-transcript-api")
+
 YOUTUBE_ID_REGEX = re.compile(r"^[a-zA-Z0-9_-]{11}$")
+
+# Server-side persistent transcript cache directory (backend/cache/{video_id}.json)
+CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "cache"
+_MEMORY_CACHE: Dict[str, List[Dict[str, Any]]] = {}
+_VIDEO_LOCKS: Dict[str, threading.Lock] = {}
+_GLOBAL_LOCK = threading.Lock()
+
+
+def _get_video_lock(video_id: str) -> threading.Lock:
+    with _GLOBAL_LOCK:
+        if video_id not in _VIDEO_LOCKS:
+            _VIDEO_LOCKS[video_id] = threading.Lock()
+        return _VIDEO_LOCKS[video_id]
+
+
+def _fix_overlapping_durations(segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    YouTube auto-generated (roll-up) captions keep 2 lines on screen at once,
+    so each raw snippet's duration extends until the *second* following snippet
+    (i.e. start[i] + duration[i] == start[i+2]), causing the video player to speak
+    2 segments worth of audio for 1 segment of text.
+    Clamp each segment's duration so it ends when the next segment starts.
+    """
+    n = len(segments)
+    for i in range(n):
+        seg = segments[i]
+        # Clean speaker arrows like '>> ' if present
+        cleaned_text = re.sub(r"^(?:>>+\s*)+", "", str(seg.get("text", ""))).strip()
+        if cleaned_text:
+            seg["text"] = cleaned_text
+
+        if i + 1 < n:
+            curr_start = float(seg["start"])
+            curr_dur = float(seg["duration"])
+            next_start = float(segments[i + 1]["start"])
+            if next_start > curr_start and (curr_start + curr_dur) > next_start:
+                seg["duration"] = round(next_start - curr_start, 2)
+    return segments
+
+
+def _get_cached_transcript(video_id: str) -> Optional[List[Dict[str, Any]]]:
+    if video_id in _MEMORY_CACHE:
+        return _MEMORY_CACHE[video_id]
+
+    cache_file = CACHE_DIR / f"{video_id}.json"
+    if cache_file.exists():
+        try:
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(data, list) and len(data) > 0:
+                data = _fix_overlapping_durations(data)
+                _MEMORY_CACHE[video_id] = data
+                return data
+        except Exception as e:
+            logger.warning(f"Failed to read transcript cache for {video_id}: {e}")
+
+    return None
+
+
+def _save_cached_transcript(video_id: str, segments: List[Dict[str, Any]]) -> None:
+    _MEMORY_CACHE[video_id] = segments
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache_file = CACHE_DIR / f"{video_id}.json"
+        cache_file.write_text(
+            json.dumps(segments, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        logger.warning(f"Failed to write transcript cache for {video_id}: {e}")
 
 # Fallback cache for demo video (Steve Jobs Stanford Address) in case YouTube temporarily rate-limits the IP
 DEMO_STEVE_JOBS_TRANSCRIPT: List[Dict[str, Any]] = [
@@ -96,74 +171,94 @@ def _clean_snippets(raw_snippets: Any) -> List[Dict[str, Any]]:
             continue
 
         clean_text = " ".join(html.unescape(raw_text).split())
+        clean_text = re.sub(r"^(?:>>+\s*)+", "", clean_text).strip()
         if not clean_text:
             continue
 
         cleaned.append({
-            "id": idx,
+            "id": len(cleaned),
             "start": round(float(raw_start), 2),
             "duration": round(float(raw_dur), 2),
             "text": clean_text
         })
-    return cleaned
+    return _fix_overlapping_durations(cleaned)
 
 
 def fetch_youtube_transcripts(video_id: str) -> List[Dict[str, Any]]:
     """
     Fetches English transcripts (both manual and auto-generated) from YouTube.
+    If already fetched before, returns the saved transcript from server cache (memory/disk)
+    without making any request to YouTube.
     If no English transcript is available or an error occurs, raises:
     ValueError("자막이 존재하지 않는 영상입니다")
     """
-    try:
+    # 1. Fast path: check memory/disk cache before acquiring lock
+    cached = _get_cached_transcript(video_id)
+    if cached is not None:
+        logger.info(f"[{video_id}] Loaded transcript from server cache ({len(cached)} segments)")
+        return cached
+
+    # 2. Per-video lock so simultaneous requests (e.g. fast refresh / double mount) only hit YouTube once
+    with _get_video_lock(video_id):
+        cached = _get_cached_transcript(video_id)
+        if cached is not None:
+            logger.info(f"[{video_id}] Loaded transcript from server cache ({len(cached)} segments)")
+            return cached
+
         try:
-            api = YouTubeTranscriptApi()
-        except TypeError:
-            api = YouTubeTranscriptApi
+            try:
+                api = YouTubeTranscriptApi()
+            except TypeError:
+                api = YouTubeTranscriptApi
 
-        list_fn = getattr(api, "list", None) or getattr(YouTubeTranscriptApi, "list_transcripts", None)
-        if not callable(list_fn):
-            raise ValueError("자막이 존재하지 않는 영상입니다")
+            list_fn = getattr(api, "list", None) or getattr(YouTubeTranscriptApi, "list_transcripts", None)
+            if not callable(list_fn):
+                raise ValueError("자막이 존재하지 않는 영상입니다")
 
-        transcript_list = list_fn(video_id)
-        
-        english_track = None
+            transcript_list = list_fn(video_id)
+            
+            english_track = None
 
-        # 1. Look for manual English transcript first
-        for t in transcript_list:
-            if t.language_code.startswith("en") and not t.is_generated:
-                english_track = t
-                break
-
-        # 2. Look for auto-generated English transcript if manual not found
-        if not english_track:
+            # 1. Look for manual English transcript first
             for t in transcript_list:
-                if t.language_code.startswith("en") and t.is_generated:
+                if t.language_code.startswith("en") and not t.is_generated:
                     english_track = t
                     break
 
-        # 3. Fallback: find any english variant
-        if not english_track:
-            try:
-                english_track = transcript_list.find_transcript(["en", "en-US", "en-GB", "en-CA", "en-AU", "en-IN"])
-            except Exception:
-                english_track = None
+            # 2. Look for auto-generated English transcript if manual not found
+            if not english_track:
+                for t in transcript_list:
+                    if t.language_code.startswith("en") and t.is_generated:
+                        english_track = t
+                        break
 
-        # If no English transcript was found
-        if not english_track:
+            # 3. Fallback: find any english variant
+            if not english_track:
+                try:
+                    english_track = transcript_list.find_transcript(["en", "en-US", "en-GB", "en-CA", "en-AU", "en-IN"])
+                except Exception:
+                    english_track = None
+
+            # If no English transcript was found
+            if not english_track:
+                raise ValueError("자막이 존재하지 않는 영상입니다")
+
+            raw_snippets = english_track.fetch()
+            segments = _clean_snippets(raw_snippets)
+
+            if not segments:
+                raise ValueError("자막이 존재하지 않는 영상입니다")
+
+            # Save to server disk & memory cache so future requests never hit YouTube again
+            _save_cached_transcript(video_id, segments)
+            logger.info(f"[{video_id}] Fetched from YouTube and saved to server cache ({len(segments)} segments)")
+            return segments
+
+        except Exception:
+            # If this is the demo video (UF8uR6Z6KLc), provide cached segments so user can always test the app
+            if video_id == "UF8uR6Z6KLc":
+                _save_cached_transcript(video_id, DEMO_STEVE_JOBS_TRANSCRIPT)
+                return DEMO_STEVE_JOBS_TRANSCRIPT
+                
+            # Clean uniform error message for all other videos
             raise ValueError("자막이 존재하지 않는 영상입니다")
-
-        raw_snippets = english_track.fetch()
-        segments = _clean_snippets(raw_snippets)
-
-        if not segments:
-            raise ValueError("자막이 존재하지 않는 영상입니다")
-
-        return segments
-
-    except Exception:
-        # If this is the demo video (UF8uR6Z6KLc), provide cached segments so user can always test the app
-        if video_id == "UF8uR6Z6KLc":
-            return DEMO_STEVE_JOBS_TRANSCRIPT
-            
-        # Clean uniform error message for all other videos
-        raise ValueError("자막이 존재하지 않는 영상입니다")
