@@ -249,6 +249,7 @@ function WatchPlayerContent() {
                 onSkip={handleSkip}
                 onJumpTo={handleJumpToSegment}
                 isPaused={isPausedForTyping}
+                videoId={data.video_id}
               />
             </div>
           </div>

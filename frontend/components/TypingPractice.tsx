@@ -7,8 +7,15 @@ import {
   Check,
   ArrowRight,
   HelpCircle,
+  Bookmark,
+  BookmarkCheck,
 } from "lucide-react";
 import { UnifiedSegment } from "@/types/transcript";
+import {
+  addVocabWord,
+  removeVocabWord,
+  getVocabList,
+} from "@/lib/vocab";
 
 interface TypingPracticeProps {
   segment: UnifiedSegment;
@@ -19,6 +26,7 @@ interface TypingPracticeProps {
   onSkip: () => void;
   onJumpTo?: (index: number) => void;
   isPaused: boolean;
+  videoId?: string;
 }
 
 export type DifficultyMode = "easy" | "hard";
@@ -54,6 +62,7 @@ export function TypingPractice({
   onSkip,
   onJumpTo,
   isPaused,
+  videoId,
 }: TypingPracticeProps) {
   const [difficulty, setDifficulty] = useState<DifficultyMode>("easy");
   const [blankInputs, setBlankInputs] = useState<Record<number, string>>({});
@@ -61,11 +70,67 @@ export function TypingPractice({
   const [jumpInput, setJumpInput] = useState(String(segmentIndex + 1));
   const [status, setStatus] = useState<"idle" | "correct" | "incorrect">("idle");
   const [shake, setShake] = useState(false);
+  const [savedWords, setSavedWords] = useState<Set<string>>(new Set());
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const firstInputRef = useRef<HTMLInputElement>(null);
   const fullInputRef = useRef<HTMLInputElement>(null);
   const jumpInputRef = useRef<HTMLInputElement>(null);
   const inputRefs = useRef<Record<number, HTMLInputElement | null>>({});
+  const toastTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToastMessage(msg);
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage(null);
+    }, 2000);
+  }, []);
+
+  const updateSavedWords = useCallback(() => {
+    const list = getVocabList();
+    const set = new Set<string>();
+    list.forEach((item) => {
+      set.add(`${item.word.toLowerCase()}_${item.sentence.trim()}`);
+    });
+    setSavedWords(set);
+  }, []);
+
+  useEffect(() => {
+    updateSavedWords();
+    window.addEventListener("vocab_updated", updateSavedWords);
+    return () => {
+      window.removeEventListener("vocab_updated", updateSavedWords);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, [updateSavedWords]);
+
+  const handleToggleWordBookmark = useCallback(
+    (rawWord: string) => {
+      const clean = rawWord.trim().replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "");
+      if (!clean) return;
+
+      const key = `${clean.toLowerCase()}_${segment.original_text.trim()}`;
+      const isSaved = savedWords.has(key);
+
+      if (isSaved) {
+        const list = getVocabList();
+        const target = list.find(
+          (item) =>
+            item.word.toLowerCase() === clean.toLowerCase() &&
+            item.sentence.trim() === segment.original_text.trim()
+        );
+        if (target) {
+          removeVocabWord(target.id);
+          showToast(`'${clean}' 단어장에서 삭제되었습니다.`);
+        }
+      } else {
+        addVocabWord(clean, segment.original_text, videoId, segment.start);
+        showToast(`'${clean}' 단어장에 추가되었습니다.`);
+      }
+    },
+    [savedWords, segment.original_text, segment.start, videoId, showToast]
+  );
 
   useEffect(() => {
     setJumpInput(String(segmentIndex + 1));
@@ -455,8 +520,19 @@ export function TypingPractice({
           <div className="flex flex-wrap items-baseline gap-x-2 gap-y-3.5 text-xl sm:text-2xl font-normal leading-relaxed text-stone-900">
             {tokens.map((token, idx) => {
               if (!token.isBlank) {
+                const key = `${token.cleanWord.toLowerCase()}_${segment.original_text.trim()}`;
+                const isSaved = savedWords.has(key);
                 return (
-                  <span key={idx} className="text-stone-800 select-none">
+                  <span
+                    key={idx}
+                    onClick={() => handleToggleWordBookmark(token.cleanWord)}
+                    className={`cursor-pointer transition-colors ${
+                      isSaved
+                        ? "text-amber-800 font-semibold underline decoration-amber-500 underline-offset-4"
+                        : "text-stone-800 hover:text-amber-900 hover:underline underline-offset-4"
+                    }`}
+                    title="클릭하여 단어장에 추가/삭제"
+                  >
                     {token.word}
                   </span>
                 );
@@ -467,9 +543,11 @@ export function TypingPractice({
                 normalizeText(value) === normalizeText(token.cleanWord);
               const isEvaluatedIncorrect =
                 status === "incorrect" && !isMatched;
+              const blankKey = `${token.cleanWord.toLowerCase()}_${segment.original_text.trim()}`;
+              const isBlankSaved = savedWords.has(blankKey);
 
               return (
-                <span key={idx} className="inline-flex items-baseline">
+                <span key={idx} className="inline-flex items-baseline relative group/blank">
                   {token.prefix && (
                     <span className="text-stone-700">{token.prefix}</span>
                   )}
@@ -483,17 +561,44 @@ export function TypingPractice({
                       handleBlankChange(token.index, e.target.value, token.cleanWord)
                     }
                     onKeyDown={(e) => handleBlankKeyDown(e, token.index)}
+                    onDoubleClick={() => handleToggleWordBookmark(token.cleanWord)}
                     style={{
                       width: `${Math.max(token.cleanWord.length * 15 + 10, 54)}px`,
                     }}
                     className={`bg-transparent text-center font-medium border-b-2 outline-none transition-colors px-1 py-0.5 ${
-                      status === "correct" || (status === "idle" && value && isMatched)
+                      isBlankSaved
+                        ? "border-b-amber-500 font-semibold text-amber-900"
+                        : status === "correct" || (status === "idle" && value && isMatched)
                         ? "text-emerald-700 border-b-emerald-600 font-semibold"
                         : isEvaluatedIncorrect
                         ? "text-rose-600 border-b-rose-500 font-semibold"
                         : "text-stone-900 border-b-stone-400 focus:border-b-stone-900 placeholder:text-stone-300"
                     }`}
+                    title={value ? "더블클릭하여 단어장에 저장/삭제" : undefined}
                   />
+                  {value && (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleToggleWordBookmark(token.cleanWord);
+                      }}
+                      className={`ml-0.5 p-0.5 rounded transition-all inline-flex items-center ${
+                        isBlankSaved
+                          ? "text-amber-800 opacity-100"
+                          : "text-stone-400 hover:text-amber-800 opacity-70 hover:opacity-100"
+                      }`}
+                      title={isBlankSaved ? "단어장에서 삭제" : "단어장에 추가"}
+                    >
+                      {isBlankSaved ? (
+                        <BookmarkCheck className="w-3.5 h-3.5 text-amber-700" />
+                      ) : (
+                        <Bookmark className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  )}
                   {token.punctuation && (
                     <span className="text-stone-700">{token.punctuation}</span>
                   )}
@@ -512,7 +617,16 @@ export function TypingPractice({
                 setFullInput(e.target.value);
                 if (status !== "idle") setStatus("idle");
               }}
-              placeholder="들리는 문장 전체를 입력하세요..."
+              onDoubleClick={(e) => {
+                const el = e.currentTarget;
+                const start = el.selectionStart ?? 0;
+                const end = el.selectionEnd ?? 0;
+                const selected = el.value.substring(start, end).trim();
+                if (selected) {
+                  handleToggleWordBookmark(selected);
+                }
+              }}
+              placeholder="들리는 문장 전체를 입력하세요... (단어 더블클릭 시 단어장 저장)"
               className={`w-full bg-transparent border-b-2 text-xl sm:text-2xl py-2 outline-none transition-colors ${
                 status === "correct"
                   ? "text-emerald-700 border-b-emerald-600 font-semibold"
@@ -600,6 +714,14 @@ export function TypingPractice({
           </button>
         </div>
       </div>
+
+      {/* Toast Notification */}
+      {toastMessage && (
+        <div className="fixed bottom-6 right-6 z-50 bg-stone-900 text-white text-xs font-medium px-4 py-2.5 rounded-xl shadow-xl animate-in fade-in slide-in-from-bottom-2 duration-150 flex items-center gap-2 border border-stone-800 pointer-events-none">
+          <BookmarkCheck className="w-4 h-4 text-amber-400" />
+          <span>{toastMessage}</span>
+        </div>
+      )}
     </div>
   );
 }
